@@ -1,0 +1,350 @@
+import { useState } from 'react';
+import { Download, Image, Loader2, AlertCircle } from 'lucide-react';
+
+export default function UniqloImageScraper() {
+  const [url, setUrl] = useState('https://www.eddiebauer.com/c/20123/women-bottoms?cm_sp=topnav_w_bottoms');
+  const [images, setImages] = useState([]);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState('');
+  const [debugInfo, setDebugInfo] = useState('');
+
+  const scrapeImages = async () => {
+    setLoading(true);
+    setError('');
+    setDebugInfo('');
+    setImages([]);
+
+    try {
+      setDebugInfo('Fetching page...');
+      
+      // Try multiple CORS proxies
+      const proxies = [
+        `https://api.allorigins.win/raw?url=${encodeURIComponent(url)}`,
+        `https://corsproxy.io/?${encodeURIComponent(url)}`,
+        `https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(url)}`
+      ];
+
+      let html = null;
+      let lastError = null;
+
+      for (const proxyUrl of proxies) {
+        try {
+          setDebugInfo(`Trying proxy: ${proxyUrl.split('?')[0]}...`);
+          const response = await fetch(proxyUrl, {
+            headers: {
+              'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'
+            }
+          });
+          
+          if (!response.ok) {
+            throw new Error(`HTTP ${response.status}`);
+          }
+          
+          html = await response.text();
+          setDebugInfo(`Success! Received ${html.length} characters`);
+          break;
+        } catch (err) {
+          lastError = err;
+          setDebugInfo(`Proxy failed: ${err.message}`);
+          continue;
+        }
+      }
+
+      if (!html) {
+        throw new Error(`All proxies failed. Last error: ${lastError?.message}`);
+      }
+
+      setDebugInfo('Parsing HTML...');
+      
+      // Parse HTML
+      const parser = new DOMParser();
+      const doc = parser.parseFromString(html, 'text/html');
+
+      // Extract all image URLs with multiple strategies
+      const imageUrls = [];
+      
+      // Strategy 1: Regular img tags
+      const imgElements = doc.querySelectorAll('img');
+      setDebugInfo(`Found ${imgElements.length} img tags`);
+      
+      imgElements.forEach((img) => {
+        const sources = [
+          img.src,
+          img.getAttribute('data-src'),
+          img.getAttribute('data-lazy-src'),
+          img.getAttribute('data-original'),
+          img.getAttribute('srcset')?.split(',')[0]?.trim().split(' ')[0]
+        ];
+
+        sources.forEach(src => {
+          if (src && !src.includes('data:image') && src.length > 10) {
+            // Make sure URL is absolute
+            let absoluteUrl = src;
+            try {
+              if (src.startsWith('//')) {
+                absoluteUrl = 'https:' + src;
+              } else if (!src.startsWith('http')) {
+                absoluteUrl = new URL(src, url).href;
+              }
+              
+              imageUrls.push({
+                url: absoluteUrl,
+                alt: img.alt || img.title || 'Image',
+                source: 'img-tag'
+              });
+            } catch (e) {
+              // Skip invalid URLs
+            }
+          }
+        });
+      });
+
+      // Strategy 2: CSS background images
+      const allElements = doc.querySelectorAll('[style*="background"]');
+      allElements.forEach(el => {
+        const style = el.getAttribute('style');
+        const matches = style?.match(/url\(['"]?([^'")\s]+)['"]?\)/g);
+        if (matches) {
+          matches.forEach(match => {
+            const urlMatch = match.match(/url\(['"]?([^'")\s]+)['"]?\)/);
+            if (urlMatch && urlMatch[1]) {
+              let src = urlMatch[1];
+              if (!src.includes('data:image') && src.length > 10) {
+                try {
+                  if (src.startsWith('//')) {
+                    src = 'https:' + src;
+                  } else if (!src.startsWith('http')) {
+                    src = new URL(src, url).href;
+                  }
+                  imageUrls.push({
+                    url: src,
+                    alt: 'Background image',
+                    source: 'css-background'
+                  });
+                } catch (e) {
+                  // Skip invalid URLs
+                }
+              }
+            }
+          });
+        }
+      });
+
+      // Strategy 3: Look for image URLs in text content
+      const textContent = doc.body.textContent || '';
+      const urlPattern = /https?:\/\/[^\s"']+\.(jpg|jpeg|png|gif|webp|svg)(?:\?[^\s"']*)?/gi;
+      const textUrls = textContent.match(urlPattern);
+      if (textUrls) {
+        textUrls.forEach(url => {
+          imageUrls.push({
+            url: url,
+            alt: 'Image from text',
+            source: 'text-content'
+          });
+        });
+      }
+
+      // Remove duplicates
+      const uniqueImages = Array.from(
+        new Map(imageUrls.map(img => [img.url, img])).values()
+      );
+
+      setDebugInfo(`Found ${uniqueImages.length} unique images`);
+      setImages(uniqueImages);
+
+      if (uniqueImages.length === 0) {
+        setError('No images found. The page might be using JavaScript to load images dynamically, which this scraper cannot access.');
+      }
+    } catch (err) {
+      setError('Failed to scrape images: ' + err.message);
+      console.error('Scraping error:', err);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const downloadImage = async (imageUrl, index) => {
+    try {
+      // Use CORS proxy for downloading too
+      const proxyUrl = `https://api.allorigins.win/raw?url=${encodeURIComponent(imageUrl)}`;
+      const response = await fetch(proxyUrl);
+      const blob = await response.blob();
+      const url = window.URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      const ext = imageUrl.match(/\.(jpg|jpeg|png|gif|webp|svg)/i)?.[1] || 'jpg';
+      a.download = `image-${index + 1}.${ext}`;
+      document.body.appendChild(a);
+      a.click();
+      window.URL.revokeObjectURL(url);
+      document.body.removeChild(a);
+    } catch (err) {
+      alert('Failed to download image: ' + err.message + '\n\nTry right-clicking the image and saving manually.');
+    }
+  };
+
+  const downloadAll = () => {
+    if (images.length > 20) {
+      if (!confirm(`This will download ${images.length} images. Continue?`)) {
+        return;
+      }
+    }
+    images.forEach((img, index) => {
+      setTimeout(() => downloadImage(img.url, index), index * 500);
+    });
+  };
+
+  const copyToClipboard = () => {
+    const urls = images.map(img => img.url).join('\n');
+    navigator.clipboard.writeText(urls);
+    alert('✓ Copied ' + images.length + ' image URLs to clipboard!');
+  };
+
+  const exportAsJSON = () => {
+    const data = JSON.stringify(images, null, 2);
+    const blob = new Blob([data], { type: 'application/json' });
+    const url = window.URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'scraped-images.json';
+    document.body.appendChild(a);
+    a.click();
+    window.URL.revokeObjectURL(url);
+    document.body.removeChild(a);
+  };
+
+  return (
+    <div className="min-h-screen bg-gradient-to-br from-slate-900 via-purple-900 to-slate-900 p-4 md:p-8">
+      <div className="max-w-7xl mx-auto">
+        <div className="text-center mb-6 md:mb-8">
+          <h1 className="text-3xl md:text-4xl font-bold text-white mb-2 flex items-center justify-center gap-3">
+            <Image className="w-8 h-8 md:w-10 md:h-10" />
+            Website Image Scraper
+          </h1>
+          <p className="text-slate-300 text-sm md:text-base">Extract all images from any webpage</p>
+        </div>
+
+        <div className="bg-white/10 backdrop-blur-lg rounded-2xl p-4 md:p-6 mb-4 md:mb-6 border border-white/20">
+          <div className="flex flex-col md:flex-row gap-3">
+            <input
+              type="text"
+              value={url}
+              onChange={(e) => setUrl(e.target.value)}
+              placeholder="Enter URL to scrape..."
+              className="flex-1 px-4 py-3 rounded-lg bg-white/20 border border-white/30 text-white placeholder-slate-300 focus:outline-none focus:ring-2 focus:ring-purple-500 text-sm md:text-base"
+            />
+            <button
+              onClick={scrapeImages}
+              disabled={loading}
+              className="px-6 py-3 bg-purple-600 hover:bg-purple-700 disabled:bg-purple-800 disabled:cursor-not-allowed text-white font-semibold rounded-lg transition-colors flex items-center justify-center gap-2 whitespace-nowrap"
+            >
+              {loading ? (
+                <>
+                  <Loader2 className="w-5 h-5 animate-spin" />
+                  Scraping...
+                </>
+              ) : (
+                'Scrape Images'
+              )}
+            </button>
+          </div>
+          
+          {debugInfo && (
+            <div className="mt-3 text-xs text-slate-300 bg-slate-800/30 rounded p-2">
+              {debugInfo}
+            </div>
+          )}
+        </div>
+
+        {error && (
+          <div className="bg-red-500/20 border border-red-500/50 rounded-lg p-4 mb-6 text-red-200 flex items-start gap-3">
+            <AlertCircle className="w-5 h-5 flex-shrink-0 mt-0.5" />
+            <div className="text-sm">{error}</div>
+          </div>
+        )}
+
+        {images.length > 0 && (
+          <div className="bg-white/10 backdrop-blur-lg rounded-2xl p-4 md:p-6 border border-white/20 mb-6">
+            <div className="flex flex-col md:flex-row items-start md:items-center justify-between mb-4 gap-3">
+              <h2 className="text-xl md:text-2xl font-bold text-white">
+                Found {images.length} images
+              </h2>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  onClick={copyToClipboard}
+                  className="px-3 md:px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white font-semibold rounded-lg transition-colors text-xs md:text-sm"
+                >
+                  Copy URLs
+                </button>
+                <button
+                  onClick={exportAsJSON}
+                  className="px-3 md:px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white font-semibold rounded-lg transition-colors text-xs md:text-sm"
+                >
+                  Export JSON
+                </button>
+                <button
+                  onClick={downloadAll}
+                  className="px-3 md:px-4 py-2 bg-green-600 hover:bg-green-700 text-white font-semibold rounded-lg transition-colors flex items-center gap-2 text-xs md:text-sm"
+                >
+                  <Download className="w-4 h-4" />
+                  Download All
+                </button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-3 md:gap-4">
+              {images.map((img, index) => (
+                <div
+                  key={index}
+                  className="bg-white/5 rounded-lg overflow-hidden border border-white/20 hover:border-purple-500/50 transition-all group"
+                >
+                  <div className="aspect-square bg-slate-800/50 flex items-center justify-center overflow-hidden">
+                    <img
+                      src={img.url}
+                      alt={img.alt}
+                      className="w-full h-full object-cover group-hover:scale-110 transition-transform"
+                      loading="lazy"
+                      onError={(e) => {
+                        e.target.style.display = 'none';
+                        e.target.parentElement.innerHTML = '<div class="text-red-400 text-xs p-2 text-center">Failed to load</div>';
+                      }}
+                    />
+                  </div>
+                  <div className="p-2 md:p-3">
+                    <p className="text-xs text-slate-300 truncate mb-2" title={img.url}>
+                      {img.alt}
+                    </p>
+                    <div className="flex gap-1 items-center">
+                      <button
+                        onClick={() => downloadImage(img.url, index)}
+                        className="flex-1 px-2 md:px-3 py-1.5 bg-purple-600/80 hover:bg-purple-600 text-white text-xs font-medium rounded transition-colors flex items-center justify-center gap-1"
+                      >
+                        <Download className="w-3 h-3" />
+                        Save
+                      </button>
+                      <a
+                        href={img.url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="px-2 py-1.5 bg-slate-600/80 hover:bg-slate-600 text-white text-xs font-medium rounded transition-colors"
+                      >
+                        View
+                      </a>
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {!loading && images.length === 0 && !error && (
+          <div className="text-center py-12 text-slate-300">
+            <Image className="w-12 h-12 md:w-16 md:h-16 mx-auto mb-4 opacity-50" />
+            <p className="text-sm md:text-base">Enter a URL and click "Scrape Images" to get started</p>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
